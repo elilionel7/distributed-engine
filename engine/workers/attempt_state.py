@@ -170,3 +170,39 @@ class AttemptState:
                 # can extend the deadline. A remaining <= 0 does not
                 # block; the next loop check then cancels.
                 self._condition.wait(timeout=remaining)
+
+    def wait_until_renewal(self, delay: float) -> bool:
+        """
+        Wait until the requested renewal delay has elapsed.
+
+        Return True if renewal may proceed.
+        Return False if the attempt is stopped, cancelled,
+        or has reached its safety deadline.
+
+        Wakes early on stop() or cancellation. True is a snapshot
+        of local safety, not a guarantee that ownership holds for
+        the renewal that follows.
+        """
+        # Computed once, before taking the lock, so lock contention
+        # and wakeups never extend the requested delay.
+        renewal_deadline = time.monotonic() + delay
+
+        with self._condition:
+            while True:
+                # One clock reading per iteration.
+                now = time.monotonic()
+
+                # Safety first: if both deadlines are reached at the
+                # same instant, safety wins and we return False.
+                if not self._is_safe_locked(now):
+                    return False
+
+                if now >= renewal_deadline:
+                    return True
+
+                # Never sleep past the safety deadline. Recalculate the
+                # wait on every wakeup without resetting the original
+                # renewal deadline. A lease extension may increase the
+                # remaining safe waiting time.
+                remaining = min(renewal_deadline, self._safety_deadline) - now
+                self._condition.wait(timeout=remaining)

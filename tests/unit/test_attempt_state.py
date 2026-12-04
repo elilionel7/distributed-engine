@@ -2,7 +2,7 @@ import queue
 import threading
 import time
 from contextlib import contextmanager
-from typing import Generator, Optional
+from typing import Callable, Generator, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -317,16 +317,18 @@ WaitEntries = queue.Queue[Optional[float]]
 
 
 @contextmanager
-def _running_watchdog(
+def _running_waiter(
     state: AttemptState,
+    target: Callable[[], None],
 ) -> Generator[tuple[threading.Thread, WaitEntries], None, None]:
     """
-    Run wait_for_deadline() in a daemon thread and record each time
-    it enters Condition.wait().
+    Run target in a daemon thread and record each time it enters
+    Condition.wait().
 
-    The real wait still runs, so the lock is released and reacquired
-    exactly as in production. On exit the watchdog is stopped and
-    joined, even if the test failed.
+    target is wait_for_deadline() or a wrapper around
+    wait_until_renewal(). The real wait still runs, so the lock is
+    released and reacquired exactly as in production. On exit the
+    attempt is stopped and the thread joined, even if the test failed.
     """
     entered: WaitEntries = queue.Queue()
     original_wait = state._condition.wait
@@ -337,26 +339,26 @@ def _running_watchdog(
 
     with patch.object(state._condition, "wait", side_effect=observed_wait):
         # daemon: a broken implementation cannot keep pytest alive.
-        watchdog = threading.Thread(target=state.wait_for_deadline, daemon=True)
-        watchdog.start()
+        waiter = threading.Thread(target=target, daemon=True)
+        waiter.start()
 
         try:
-            yield watchdog, entered
+            yield waiter, entered
         finally:
             state.stop()
-            watchdog.join(timeout=THREAD_TIMEOUT)
+            waiter.join(timeout=THREAD_TIMEOUT)
 
 
 def _await_wait(entered: WaitEntries) -> Optional[float]:
     """
-    Block until the watchdog enters Condition.wait() once more.
+    Block until the waiter enters Condition.wait() once more.
 
     Returns the timeout it is waiting with.
     """
     try:
         return entered.get(timeout=THREAD_TIMEOUT)
     except queue.Empty:
-        pytest.fail("watchdog did not reach Condition.wait()")
+        pytest.fail("waiter did not reach Condition.wait()")
 
 
 def _advance_and_notify(
@@ -381,7 +383,7 @@ def test_watchdog_cancels_on_deadline() -> None:
     with patch(CLOCK, return_value=100.0) as clock:
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             _await_wait(entered)
 
             _advance_and_notify(state, clock, 125.0)
@@ -425,7 +427,7 @@ def test_watchdog_exits_on_cancel() -> None:
     with patch(CLOCK, return_value=100.0):
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             _await_wait(entered)
 
             state.cancel()
@@ -439,7 +441,7 @@ def test_watchdog_exits_on_stop() -> None:
     with patch(CLOCK, return_value=100.0):
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             _await_wait(entered)
 
             state.stop()
@@ -453,7 +455,7 @@ def test_watchdog_respects_renewed_deadline() -> None:
     with patch(CLOCK, return_value=100.0) as clock:
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             # now=100, deadline=125
             assert _await_wait(entered) == pytest.approx(25.0)
 
@@ -479,7 +481,7 @@ def test_watchdog_handles_spurious_wakeup() -> None:
     with patch(CLOCK, return_value=100.0) as clock:
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             _await_wait(entered)
 
             # Woken with nothing changed: must re-check and wait again.
@@ -495,7 +497,7 @@ def test_late_renewal_cannot_revive_cancelled_attempt() -> None:
     with patch(CLOCK, return_value=100.0) as clock:
         state = AttemptState(100.0, WorkerConfig())
 
-        with _running_watchdog(state) as (watchdog, entered):
+        with _running_waiter(state, state.wait_for_deadline) as (watchdog, entered):
             _await_wait(entered)
 
             _advance_and_notify(state, clock, 126.0)
@@ -507,3 +509,150 @@ def test_late_renewal_cannot_revive_cancelled_attempt() -> None:
             assert not state.confirm_renewal(110.0)
             assert state.ownership_lost.is_set()
             assert not state.is_safe()
+
+
+# --- wait_until_renewal() ---------------------------------------------
+# Claim started at 100, so the safety deadline is 125.
+
+
+def _renewal_target(
+    state: AttemptState,
+    delay: float,
+) -> tuple[Callable[[], None], queue.Queue[bool]]:
+    """
+    Wrap wait_until_renewal() for a thread and capture its result.
+
+    threading.Thread discards its target's return value, so the
+    result is put on a queue for the test to read after the join.
+    """
+    results: queue.Queue[bool] = queue.Queue()
+
+    def target() -> None:
+        results.put(state.wait_until_renewal(delay))
+
+    return target, results
+
+
+def _result(results: queue.Queue[bool]) -> bool:
+    return results.get(timeout=THREAD_TIMEOUT)
+
+
+def test_wait_until_renewal_returns_true_after_delay() -> None:
+    with patch(CLOCK, return_value=100.0) as clock:
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 10.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            assert _await_wait(entered) == pytest.approx(10.0)
+
+            _advance_and_notify(state, clock, 110.0)
+
+            _assert_exits(waiter)
+            assert _result(results) is True
+            assert not state.ownership_lost.is_set()
+            assert not state.stop_event.is_set()
+
+
+def test_wait_until_renewal_rejects_cancelled_attempt() -> None:
+    # Already cancelled: returns at once, no thread needed.
+    with patch(CLOCK, return_value=100.0):
+        state = AttemptState(100.0, WorkerConfig())
+        state.cancel()
+
+        assert state.wait_until_renewal(10.0) is False
+
+    assert state.ownership_lost.is_set()
+
+
+def test_wait_until_renewal_rejects_stopped_attempt() -> None:
+    with patch(CLOCK, return_value=100.0):
+        state = AttemptState(100.0, WorkerConfig())
+        state.stop()
+
+        assert state.wait_until_renewal(10.0) is False
+
+    assert not state.ownership_lost.is_set()
+
+
+def test_wait_until_renewal_wakes_on_cancel() -> None:
+    with patch(CLOCK, return_value=100.0):
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 10.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            _await_wait(entered)
+
+            state.cancel()
+
+            _assert_exits(waiter)
+            assert _result(results) is False
+            assert state.ownership_lost.is_set()
+            assert not state.stop_event.is_set()
+
+
+def test_wait_until_renewal_wakes_on_stop() -> None:
+    with patch(CLOCK, return_value=100.0):
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 10.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            _await_wait(entered)
+
+            state.stop()
+
+            _assert_exits(waiter)
+            assert _result(results) is False
+            assert not state.ownership_lost.is_set()
+
+
+def test_wait_until_renewal_respects_safety_deadline() -> None:
+    # Requested delay ends at 130, but the safety deadline is 125:
+    # the wait is capped at 25 seconds and then cancels.
+    with patch(CLOCK, return_value=100.0) as clock:
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 30.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            assert _await_wait(entered) == pytest.approx(25.0)
+
+            _advance_and_notify(state, clock, 125.0)
+
+            _assert_exits(waiter)
+            assert _result(results) is False
+            # Detected by the heartbeat's own wait, with no watchdog.
+            assert state.ownership_lost.is_set()
+
+
+def test_wait_until_renewal_prioritizes_safety_at_equal_deadlines() -> None:
+    # At 115, a 10-second delay ends at 125: the safety deadline.
+    with patch(CLOCK, return_value=115.0) as clock:
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 10.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            assert _await_wait(entered) == pytest.approx(10.0)
+
+            _advance_and_notify(state, clock, 125.0)
+
+            _assert_exits(waiter)
+            assert _result(results) is False
+            assert state.ownership_lost.is_set()
+
+
+def test_wait_until_renewal_handles_spurious_wakeup() -> None:
+    with patch(CLOCK, return_value=100.0) as clock:
+        state = AttemptState(100.0, WorkerConfig())
+        target, results = _renewal_target(state, 10.0)
+
+        with _running_waiter(state, target) as (waiter, entered):
+            assert _await_wait(entered) == pytest.approx(10.0)
+
+            # Woken early: the remaining wait shrinks; it is not reset.
+            _advance_and_notify(state, clock, 104.0)
+            assert _await_wait(entered) == pytest.approx(6.0)
+
+            _advance_and_notify(state, clock, 110.0)
+
+            _assert_exits(waiter)
+            assert _result(results) is True
+            assert not state.ownership_lost.is_set()
