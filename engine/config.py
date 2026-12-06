@@ -36,6 +36,10 @@ class WorkerConfig:
     # How long a running job gets to finish after a shutdown signal
     shutdown_grace_period: float = 60.0
 
+    # Shared budget for joining an attempt's background threads
+    # after it ends. Independent of shutdown_grace_period.
+    thread_cleanup_timeout: float = 5.0
+
     def __post_init__(self) -> None:
         for name in (
             "lease_seconds",
@@ -48,6 +52,7 @@ class WorkerConfig:
             "finalization_timeout",
             "finalization_retry_delay",
             "shutdown_grace_period",
+            "thread_cleanup_timeout",
         ):
             _require_positive(name, getattr(self, name))
 

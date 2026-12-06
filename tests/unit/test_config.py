@@ -18,6 +18,7 @@ DURATION_FIELDS = [
     "finalization_timeout",
     "finalization_retry_delay",
     "shutdown_grace_period",
+    "thread_cleanup_timeout",
 ]
 
 POOL_DURATION_FIELDS = (
@@ -47,6 +48,7 @@ def test_default_config_is_valid():
     assert config.finalization_retry_delay == 1.0
 
     assert config.shutdown_grace_period == 60.0
+    assert config.thread_cleanup_timeout == 5.0
 
 def test_custom_config_is_valid() -> None:
     default_config = WorkerConfig()
@@ -59,6 +61,7 @@ def test_custom_config_is_valid() -> None:
         poll_initial_delay=0.5,
         poll_max_delay=5.0,
         finalization_max_retries=5,
+        thread_cleanup_timeout=8.0,
     )
 
     # Verify overridden values
@@ -69,6 +72,7 @@ def test_custom_config_is_valid() -> None:
     assert config.poll_initial_delay == 0.5
     assert config.poll_max_delay == 5.0
     assert config.finalization_max_retries == 5
+    assert config.thread_cleanup_timeout == 8.0
 
     # Verify unspecified fields retain their defaults
     assert config.recovery_interval == 10.0
