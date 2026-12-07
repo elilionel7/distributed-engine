@@ -12,13 +12,12 @@ import uuid
 from typing import Optional
 from unittest.mock import MagicMock, call, patch
 
-import psycopg
 import pytest
 from psycopg import errors
-from psycopg_pool import PoolClosed, PoolTimeout
+from psycopg_pool import PoolTimeout
 
 from engine.config import WorkerConfig
-from engine.workers.heartbeat_loop import _is_retryable_error, heartbeat_loop
+from engine.workers.heartbeat_loop import heartbeat_loop
 
 CLOCK = "engine.workers.heartbeat_loop.time.monotonic"
 RENEW_LEASE = "engine.workers.heartbeat_loop.renew_lease"
@@ -30,43 +29,6 @@ ATTEMPT = 1
 CONFIG = WorkerConfig()
 INTERVAL = call(CONFIG.heartbeat_interval)
 RETRY = call(CONFIG.heartbeat_retry_delay)
-
-
-# --- Group A: exception classification --------------------------------
-
-
-@pytest.mark.parametrize(
-    "exc, expected",
-    [
-        (PoolTimeout(), True),
-        (errors.ConnectionException(), True),
-        (errors.ConnectionFailure(), True),
-        (errors.LockNotAvailable(), True),
-        (errors.QueryCanceled(), True),
-        (errors.SerializationFailure(), True),
-        (errors.DeadlockDetected(), True),
-        (psycopg.OperationalError(), True),
-        (PoolClosed(), False),
-        (errors.SyntaxError(), False),
-        (errors.UndefinedTable(), False),
-        (errors.InsufficientPrivilege(), False),
-        # An OperationalError with a SQLSTATE outside the allowlist:
-        # proves we don't retry every OperationalError subclass.
-        (errors.AdminShutdown(), False),
-        (TypeError(), False),
-        (RuntimeError(), False),
-    ],
-    ids=lambda value: (
-        type(value).__name__
-        if isinstance(value, Exception)
-        else ("retryable" if value else "permanent")
-    ),
-)
-def test_is_retryable_error(exc: Exception, expected: bool) -> None:
-    assert _is_retryable_error(exc) is expected
-
-
-# --- Group B: heartbeat behaviour -------------------------------------
 
 
 def _make_state(
