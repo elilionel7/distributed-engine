@@ -7,9 +7,8 @@ from uuid import UUID
 from engine.config import WorkerConfig
 from engine.persistence.pools import DatabasePools
 from engine.workers.attempt_state import AttemptState
-from engine.workers.complete_job import complete_job
 from engine.workers.execute_job import OwnershipLost, execute_job
-from engine.workers.fail_job import fail_job
+from engine.workers.finalize_job import finalize_job
 from engine.workers.heartbeat_loop import heartbeat_loop
 
 logger = logging.getLogger(__name__)
@@ -63,7 +62,9 @@ def process_job(
         _start_background_threads(
             started_threads, pools, worker_id, job, state, config
         )
-        completed = _execute_and_finalize(pools, worker_id, job, state)
+        completed = _execute_and_finalize(
+            pools, worker_id, job, state, config
+        )
     finally:
         # Runs on every path: normal return, startup failure, a
         # finalization error, or Ctrl+C. stop() wakes both threads.
@@ -152,8 +153,9 @@ def _execute_and_finalize(
     worker_id: str,
     job: dict[str, Any],
     state: AttemptState,
+    config: WorkerConfig,
 ) -> bool:
-    """Execute the job, then record the outcome if still safe."""
+    """Execute the job, then hand its outcome to finalize_job()."""
     if not state.is_safe():
         _log_abandoned(job)
         return False
@@ -172,51 +174,18 @@ def _execute_and_finalize(
         logger.exception("Execution failed for job %s", job["id"])
         failed = True
 
-    return _finalize(pools, worker_id, job, state, failed)
-
-
-def _finalize(
-    pools: DatabasePools,
-    worker_id: str,
-    job: dict[str, Any],
-    state: AttemptState,
-    failed: bool,
-) -> bool:
-    """
-    Record completion or failure in a single attempt.
-
-    The heartbeat keeps renewing the lease throughout. Retries and
-    reconciliation of ambiguous outcomes are deferred to Step 6;
-    database errors propagate to the caller for now.
-    """
-    if not state.is_safe():
-        _log_abandoned(job)
-        return False
-
-    # Borrow a general connection only for the finalization itself.
-    with pools.general.connection() as conn:
-        # Acquiring can block up to acquire_timeout; recheck.
-        if not state.is_safe():
-            _log_abandoned(job)
-            return False
-
-        if failed:
-            recorded = fail_job(conn, job["id"], worker_id, job["attempt"])
-
-            if not recorded:
-                logger.warning(
-                    "Failure update rejected for job %s",
-                    job["id"],
-                )
-
-            return False
-
-        completed = complete_job(conn, job["id"], worker_id, job["attempt"])
-
-    if not completed:
-        logger.warning("Completion rejected for job %s", job["id"])
-
-    return completed
+    # The heartbeat and watchdog are still running: finalization
+    # retries depend on the lease being renewed and on cancellation
+    # still being detected.
+    return finalize_job(
+        pools,
+        job["id"],
+        worker_id,
+        job["attempt"],
+        state,
+        config,
+        failed,
+    )
 
 
 def _join_threads(

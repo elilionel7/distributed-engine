@@ -1,15 +1,16 @@
 """
 Unit tests for process_job().
 
-AttemptState, threading.Thread, execute_job(), complete_job(),
-fail_job() and the pools are mocked: the real thread coordination is
-covered by the AttemptState and heartbeat tests. WorkerConfig is real
+AttemptState, threading.Thread, execute_job(), finalize_job() and the
+pools are mocked: thread coordination is covered by the AttemptState
+and heartbeat tests, and finalization (retries, reconciliation,
+connections) by test_finalize_job.py. WorkerConfig is real
 (thread_cleanup_timeout 5.0).
 
 The mock AttemptState is safe until cancel() is called, unless a test
-scripts is_safe() itself. process_job() calls is_safe() at four points,
-in order: before startup, before execution, before finalization, and
-after acquiring the general connection.
+scripts is_safe() itself. process_job() calls is_safe() at two points,
+in order: before startup and before execution. Safety during
+finalization is the coordinator's to check.
 """
 
 import logging
@@ -19,8 +20,8 @@ from contextlib import ExitStack
 from typing import Any
 from unittest.mock import MagicMock, call, patch
 
-import psycopg
 import pytest
+from psycopg import errors
 
 from engine.config import WorkerConfig
 from engine.workers.execute_job import OwnershipLost
@@ -65,16 +66,15 @@ class Harness:
         # Kept for asserting how AttemptState was constructed.
         self.state_class = MagicMock(return_value=self.state)
 
+        # Only pools.heartbeat is used directly, by the heartbeat
+        # thread; finalize_job() receives the pools unopened.
         self.pools = MagicMock()
-        self.connection = self.pools.general.connection.return_value
-        self.conn = self.connection.__enter__.return_value
 
         self.execute_job = MagicMock()
-        self.complete_job = MagicMock(return_value=True)
-        self.fail_job = MagicMock(return_value=True)
+        # True: PostgreSQL confirmed completion.
+        self.finalize_job = MagicMock(return_value=True)
         self.manager.attach_mock(self.execute_job, "execute_job")
-        self.manager.attach_mock(self.complete_job, "complete_job")
-        self.manager.attach_mock(self.fail_job, "fail_job")
+        self.manager.attach_mock(self.finalize_job, "finalize_job")
 
         # Per-kind behaviour for threads not yet constructed:
         # {"watchdog": {"start": exc, "alive": True, "construct": exc}}
@@ -115,13 +115,26 @@ class Harness:
                 patch.object(threading, "Thread", self.thread_class)
             )
             stack.enter_context(patch(f"{MODULE}.execute_job", self.execute_job))
-            stack.enter_context(patch(f"{MODULE}.complete_job", self.complete_job))
-            stack.enter_context(patch(f"{MODULE}.fail_job", self.fail_job))
+            stack.enter_context(
+                patch(f"{MODULE}.finalize_job", self.finalize_job)
+            )
             stack.enter_context(patch(CLOCK, return_value=200.0))
 
             return process_job(
                 self.pools, WORKER_ID, JOB, CLAIM_STARTED_AT, CONFIG
             )
+
+    def assert_finalized_once(self, *, failed: bool) -> None:
+        """finalize_job() was called once, with all seven arguments."""
+        self.finalize_job.assert_called_once_with(
+            self.pools,
+            JOB_ID,
+            WORKER_ID,
+            ATTEMPT,
+            self.state,
+            CONFIG,
+            failed,
+        )
 
     def calls(self, *prefixes: str) -> list[str]:
         """Names of recorded calls that start with any of prefixes."""
@@ -140,10 +153,10 @@ def _assert_cleaned_up(harness: Harness) -> None:
         thread.join.assert_called_once()
 
 
-# --- Group A: execution and finalization ------------------------------
+# --- Group A: execution and delegation --------------------------------
 
 
-def test_successful_execution_completes_job(harness: Harness) -> None:
+def test_successful_execution_delegates_completion(harness: Harness) -> None:
     assert harness.run() is True
 
     # Anchored to the claim request start, not the current time.
@@ -152,34 +165,34 @@ def test_successful_execution_completes_job(harness: Harness) -> None:
     harness.execute_job.assert_called_once_with(
         JOB, harness.state.ownership_lost
     )
-    harness.complete_job.assert_called_once_with(
-        harness.conn, JOB_ID, WORKER_ID, ATTEMPT
-    )
-    harness.fail_job.assert_not_called()
+    harness.assert_finalized_once(failed=False)
     _assert_cleaned_up(harness)
 
 
-def test_execution_failure_is_recorded(harness: Harness) -> None:
+def test_execution_failure_delegates_with_failed(harness: Harness) -> None:
     harness.execute_job.side_effect = ValueError("job failed")
+    harness.finalize_job.return_value = False
 
     assert harness.run() is False
 
-    harness.fail_job.assert_called_once_with(
-        harness.conn, JOB_ID, WORKER_ID, ATTEMPT
-    )
-    harness.complete_job.assert_not_called()
+    harness.assert_finalized_once(failed=True)
     _assert_cleaned_up(harness)
 
 
-def test_ownership_lost_cancels_without_finalizing(harness: Harness) -> None:
+def test_ownership_lost_cancels_before_delegating(harness: Harness) -> None:
     harness.execute_job.side_effect = OwnershipLost(JOB_ID)
+    harness.finalize_job.return_value = False
 
     assert harness.run() is False
 
     harness.state.cancel.assert_called_once_with()
-    harness.pools.general.connection.assert_not_called()
-    harness.complete_job.assert_not_called()
-    harness.fail_job.assert_not_called()
+    # Not a job failure: the coordinator sees the cancelled state and
+    # does not write (covered by test_finalize_job.py).
+    harness.assert_finalized_once(failed=False)
+    assert harness.calls("state.cancel", "finalize_job") == [
+        "state.cancel",
+        "finalize_job",
+    ]
     _assert_cleaned_up(harness)
 
 
@@ -190,7 +203,7 @@ def test_initially_expired_window_starts_nothing(harness: Harness) -> None:
 
     harness.thread_class.assert_not_called()
     harness.execute_job.assert_not_called()
-    harness.pools.general.connection.assert_not_called()
+    harness.finalize_job.assert_not_called()
 
 
 def test_unsafe_after_thread_startup_skips_execution(
@@ -202,83 +215,61 @@ def test_unsafe_after_thread_startup_skips_execution(
 
     assert set(harness.threads) == {"watchdog", "heartbeat"}
     harness.execute_job.assert_not_called()
-    harness.pools.general.connection.assert_not_called()
+    harness.finalize_job.assert_not_called()
     _assert_cleaned_up(harness)
 
 
-def test_unsafe_after_execution_skips_finalization(harness: Harness) -> None:
+def test_unsafe_after_execution_still_delegates(harness: Harness) -> None:
+    # Safe for startup and execution, unsafe afterwards: process_job()
+    # does not decide that itself. The coordinator still gets the
+    # outcome, and may confirm a completion or decline to write.
     harness.state.is_safe.side_effect = [True, True, False]
+    harness.finalize_job.return_value = False
 
     assert harness.run() is False
 
     harness.execute_job.assert_called_once()
-    harness.pools.general.connection.assert_not_called()
-    harness.complete_job.assert_not_called()
+    harness.assert_finalized_once(failed=False)
     _assert_cleaned_up(harness)
 
 
-def test_unsafe_after_acquiring_connection_skips_sql(
-    harness: Harness,
-) -> None:
-    harness.state.is_safe.side_effect = [True, True, True, False]
+def test_coordinator_false_is_propagated(harness: Harness) -> None:
+    harness.finalize_job.return_value = False
 
     assert harness.run() is False
 
-    harness.pools.general.connection.assert_called_once_with()
-    harness.complete_job.assert_not_called()
-    harness.fail_job.assert_not_called()
-    # The connection was still returned to the pool.
-    harness.connection.__exit__.assert_called_once()
-    _assert_cleaned_up(harness)
-
-
-def test_completion_rejected_returns_false(harness: Harness) -> None:
-    harness.complete_job.return_value = False
-
-    assert harness.run() is False
-
-    harness.complete_job.assert_called_once()
-    harness.fail_job.assert_not_called()
-
-
-def test_failure_recording_rejected_returns_false(harness: Harness) -> None:
-    harness.execute_job.side_effect = ValueError("job failed")
-    harness.fail_job.return_value = False
-
-    assert harness.run() is False
-
-    harness.fail_job.assert_called_once()
-    harness.complete_job.assert_not_called()
+    harness.assert_finalized_once(failed=False)
 
 
 def test_finalization_error_propagates_and_cleans_up(
     harness: Harness,
 ) -> None:
-    error = psycopg.OperationalError("connection lost")
-    harness.complete_job.side_effect = error
+    error = errors.SyntaxError("bad finalization SQL")
+    harness.finalize_job.side_effect = error
 
-    with pytest.raises(psycopg.OperationalError) as exc_info:
+    with pytest.raises(errors.SyntaxError) as exc_info:
         harness.run()
 
     assert exc_info.value is error
-    # Not mistaken for a job failure.
-    harness.fail_job.assert_not_called()
+    # Called once: no second finalization, and not mistaken for a
+    # job failure.
+    harness.assert_finalized_once(failed=False)
     _assert_cleaned_up(harness)
 
 
 def test_confirmed_completion_survives_concurrent_cancellation(
     harness: Harness,
 ) -> None:
-    # The watchdog cancels while complete_job() is committing.
-    def complete_during_cancel(*args: Any) -> bool:
+    # The watchdog cancels while finalization is confirming completion.
+    def finalize_during_cancel(*args: Any) -> bool:
         harness.state.cancel()
         return True
 
-    harness.complete_job.side_effect = complete_during_cancel
+    harness.finalize_job.side_effect = finalize_during_cancel
 
-    # PostgreSQL confirmed completion: that result stands.
+    # The coordinator confirmed completion: process_job() keeps it.
     assert harness.run() is True
-    harness.fail_job.assert_not_called()
+    harness.finalize_job.assert_called_once()
 
 
 # --- Group B: thread lifecycle ----------------------------------------
@@ -362,14 +353,14 @@ def test_thread_construction_failure_is_lifecycle_error(
 def test_threads_stay_active_during_finalization(harness: Harness) -> None:
     observed: dict[str, bool] = {}
 
-    def complete(*args: Any) -> bool:
+    def finalize(*args: Any) -> bool:
         observed["stopped"] = harness.state.stop.called
         observed["joined"] = any(
             thread.join.called for thread in harness.threads.values()
         )
         return True
 
-    harness.complete_job.side_effect = complete
+    harness.finalize_job.side_effect = finalize
 
     harness.run()
 
@@ -380,8 +371,8 @@ def test_normal_cleanup_stops_then_joins_both(harness: Harness) -> None:
     harness.run()
 
     assert harness.calls(
-        "complete_job", "state.stop", "watchdog.join", "heartbeat.join"
-    ) == ["complete_job", "state.stop", "watchdog.join", "heartbeat.join"]
+        "finalize_job", "state.stop", "watchdog.join", "heartbeat.join"
+    ) == ["finalize_job", "state.stop", "watchdog.join", "heartbeat.join"]
     # Fixed clock: each join gets the full shared budget.
     harness.threads["watchdog"].join.assert_called_once_with(
         timeout=CONFIG.thread_cleanup_timeout
@@ -434,8 +425,7 @@ def test_completion_then_cleanup_failure(
             harness.run()
 
     # The job was completed and must not be recorded as failed.
-    harness.complete_job.assert_called_once()
-    harness.fail_job.assert_not_called()
+    harness.assert_finalized_once(failed=False)
     assert "completion_confirmed: True" in caplog.text
 
 
@@ -447,9 +437,8 @@ def test_keyboard_interrupt_cleans_up_and_propagates(
     with pytest.raises(KeyboardInterrupt):
         harness.run()
 
-    # Not treated as a job failure.
-    harness.fail_job.assert_not_called()
-    harness.complete_job.assert_not_called()
+    # Not treated as a job failure: nothing is finalized.
+    harness.finalize_job.assert_not_called()
     _assert_cleaned_up(harness)
 
 
