@@ -220,11 +220,19 @@ def test_unsafe_after_thread_startup_skips_execution(
 
 
 def test_unsafe_after_execution_still_delegates(harness: Harness) -> None:
-    # Safe for startup and execution, unsafe afterwards: process_job()
-    # does not decide that itself. The coordinator still gets the
-    # outcome, and may confirm a completion or decline to write.
-    harness.state.is_safe.side_effect = [True, True, False]
-    harness.finalize_job.return_value = False
+    # The watchdog cancels during execution. process_job() does not
+    # decide what that means: the coordinator still gets the outcome,
+    # and may confirm a completion or decline to write.
+    def execute_and_cancel(*args: Any) -> None:
+        harness.state.cancel()
+
+    def finalize(*args: Any) -> bool:
+        # The coordinator really does receive an unsafe attempt.
+        assert harness.state.is_safe() is False
+        return False
+
+    harness.execute_job.side_effect = execute_and_cancel
+    harness.finalize_job.side_effect = finalize
 
     assert harness.run() is False
 
