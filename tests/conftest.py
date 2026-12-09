@@ -1,7 +1,12 @@
 import os
+from collections.abc import Iterator
 
 import psycopg
 import pytest
+
+from engine.config import DatabaseConfig
+from engine.persistence.db import get_test_database_url
+from engine.persistence.pools import DatabasePools
 
 
 def database_url():
@@ -67,3 +72,21 @@ def conn_monitor():
     """
     with psycopg.connect(database_url(), autocommit=True) as connection:
         yield connection
+
+
+@pytest.fixture
+def database_pools() -> Iterator[DatabasePools]:
+    """
+    Real pools on the test database; always closed afterwards.
+
+    open() is outside the try: if it fails it has already closed
+    both pools itself. Request after clean_jobs, so the pools close
+    before TRUNCATE runs.
+    """
+    pools = DatabasePools(get_test_database_url(), DatabaseConfig())
+    pools.open()
+
+    try:
+        yield pools
+    finally:
+        pools.close()
