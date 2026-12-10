@@ -240,47 +240,40 @@ def test_retryable_acquisition_error_waits_and_retries(
 # --- Non-retryable errors ---------------------------------------------
 
 
-def test_non_retryable_error_signals_shutdown(
+def test_non_retryable_error_propagates(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     error = errors.UndefinedTable("relation \"jobs\" does not exist")
     harness = Harness([error])
 
-    with caplog.at_level(logging.WARNING, logger=LOGGER):
-        recover = harness.run()
+    with caplog.at_level(logging.WARNING, logger=LOGGER), \
+            pytest.raises(errors.UndefinedTable) as raised:
+        harness.run()
 
-    recover.assert_called_once_with(harness.conn)
-    harness.stop_event.set.assert_called_once_with()
-    # Released, then exits without waiting for another interval.
+    assert raised.value is error
+    # Shutdown is now the runtime's job, not the recovery loop's.
+    harness.stop_event.set.assert_not_called()
+    # Released, then propagates without waiting for another interval.
     assert harness.manager.mock_calls == [
         call.acquire(),
         call.recover(harness.conn),
         call.release(),
     ]
-
-    [record] = _records(caplog, logging.ERROR)
-    assert record.exc_info is not None
-    assert record.exc_info[1] is error
+    # Not logged as a retry; the runtime logs the failure.
     assert _records(caplog, logging.WARNING) == []
 
 
-def test_unexpected_result_error_signals_shutdown(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_unexpected_result_error_propagates() -> None:
     # A changed return shape: the KeyError happens after the
     # connection is released, outside any database call.
     harness = Harness([{"requeued": 5, "failed": 2}])
 
-    with caplog.at_level(logging.WARNING, logger=LOGGER):
+    with pytest.raises(KeyError):
         harness.run()
 
-    harness.stop_event.set.assert_called_once_with()
+    harness.stop_event.set.assert_not_called()
     harness.stop_event.wait.assert_not_called()
     assert harness.manager.mock_calls[-1] == call.release()
-
-    [record] = _records(caplog, logging.ERROR)
-    assert record.exc_info is not None
-    assert isinstance(record.exc_info[1], KeyError)
 
 
 # --- Shutdown and connection lifecycle --------------------------------

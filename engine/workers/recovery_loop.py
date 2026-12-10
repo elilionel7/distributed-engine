@@ -19,10 +19,11 @@ def recovery_loop(
 
     Runs one pass immediately, then waits recovery_interval seconds
     between passes until stop_event is set. Retryable database errors
-    skip to the next interval. A non-retryable error sets stop_event
-    so the worker stops claiming jobs, then returns.
+    skip to the next interval. Any other exception propagates: the
+    worker runtime records it and requests shutdown.
 
-    Shutdown and pool closure belong to the worker runtime, not here.
+    Shutdown belongs to the worker runtime, and pool closure to the
+    process entry point, not here.
     """
     while not stop_event.is_set():
         try:
@@ -36,7 +37,7 @@ def recovery_loop(
 
             # The connection has already been released. Processing
             # stays inside the try so unexpected result errors follow
-            # the same shutdown policy as database errors.
+            # the same policy as database errors.
             # Most passes find nothing; log only actual state changes.
             if counts["retried"] or counts["failed"]:
                 logger.info(
@@ -46,14 +47,10 @@ def recovery_loop(
                 )
         except Exception as exc:
             if not is_retryable_database_error(exc):
-                # This error is outside our retry policy.
-                # Request worker shutdown rather than silently
-                # losing the recovery service.
-                logger.exception(
-                    "Non-retryable recovery error; requesting worker shutdown"
-                )
-                stop_event.set()
-                return
+                # This error is outside our retry policy. The runtime
+                # records it and requests shutdown, rather than
+                # silently losing the recovery service.
+                raise
 
             logger.warning(
                 "Recovery pass failed; retrying in %s seconds",
