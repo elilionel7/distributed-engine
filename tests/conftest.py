@@ -1,5 +1,6 @@
 import os
 from collections.abc import Iterator
+from typing import Tuple
 
 import psycopg
 import pytest
@@ -90,3 +91,28 @@ def database_pools() -> Iterator[DatabasePools]:
         yield pools
     finally:
         pools.close()
+
+
+@pytest.fixture
+def two_worker_pools() -> Iterator[Tuple[DatabasePools, DatabasePools]]:
+    """
+    Two independent sets of pools on the test database, one per
+    worker, as in a real deployment. Always closed afterwards.
+
+    Each close() is safe on pools that never opened, so both are
+    closed even if opening the second set fails. Request after
+    clean_jobs, so the pools close before TRUNCATE runs.
+    """
+    url = get_test_database_url()
+    first = DatabasePools(url, DatabaseConfig())
+    second = DatabasePools(url, DatabaseConfig())
+
+    try:
+        first.open()
+        second.open()
+        yield first, second
+    finally:
+        try:
+            second.close()
+        finally:
+            first.close()
